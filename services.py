@@ -4,6 +4,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from .errors import LocalTranscriptionError
+from .environment import build_settings_context
 from fuckclassroom.core.plugins import PluginContext
 from fuckclassroom.plugins.process_runtime import ProcessPluginError, ProcessPluginHost
 from fuckclassroom.plugins.rpc import PLUGIN_RPC_API_VERSION
@@ -112,6 +113,50 @@ def setup_services(context: PluginContext) -> None:
     )
     context.services.add("transcription_process_host", host)
     context.services.add("transcription_service", TranscriptionProcessProxy(host))
+    from .routes import register_rpc
+
+    register_rpc(context)
+
+
+_DOWNLOAD_TITLE = "下载语音模型 · "
+_DELETE_TITLE = "删除语音模型 · "
+
+
+def start_model_task(context, model, *, delete=False):
+    services = context.services
+    transcription = services.get("transcription_service")
+    operation = transcription.delete_model if delete else transcription.download_model
+
+    def worker(progress):
+        operation(model, progress=progress)
+        return "/settings#transcription"
+
+    return services.get("task_manager").start((_DELETE_TITLE if delete else _DOWNLOAD_TITLE) + model, worker)
+
+
+def transcription_status(context):
+    config = context.config
+    services = context.services
+    settings = build_settings_context(services, None)
+    runtime = settings["asr_runtime"]
+    models = settings["asr_model_statuses"]
+    active_tasks = [
+        task for task in services.get("task_manager").list_for_overview()
+        if task.status in {"queued", "running"} and task.title.startswith(_DOWNLOAD_TITLE)
+    ]
+    return {
+        "model": config.asr_model, "device": config.asr_device, "compute_type": config.asr_compute_type,
+        "cpu_available": bool(runtime["ctranslate2_version"]),
+        **runtime,
+        "models": models,
+        "installed_models": [model["model"] for model in models if model["installed"]],
+        "model_status_error": settings["asr_model_status_error"],
+        "active_download_tasks": [
+            {"id": task.id, "model": task.title.removeprefix(_DOWNLOAD_TITLE),
+             "status": task.status, "progress": task.progress}
+            for task in active_tasks
+        ],
+    }
 
 
 async def startup(context: PluginContext) -> None:

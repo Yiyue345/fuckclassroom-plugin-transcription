@@ -5,7 +5,8 @@ import shutil
 import threading
 import time
 from concurrent.futures import Future, ThreadPoolExecutor, wait
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
+from tempfile import TemporaryDirectory
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable
@@ -80,6 +81,7 @@ class LocalTranscriptionService:
         *,
         force: bool = False,
         duration_hint_seconds: float | None = None,
+        stage_audio: bool = False,
     ) -> LocalTranscriptionResult:
         if not video_url:
             raise LocalTranscriptionError("本课次没有可用的课堂录像")
@@ -101,7 +103,27 @@ class LocalTranscriptionService:
                 )
 
         duration_hint = max(0.0, float(duration_hint_seconds or 0.0))
-        with _transcription_slot(self.config.asr_max_concurrent_tasks, progress):
+        with ExitStack() as stack:
+            slot = _transcription_slot(self.config.asr_max_concurrent_tasks, progress)
+            if stage_audio and urlparse(video_url).scheme in {"http", "https"}:
+                from .lesson_audio import download, download_turn
+
+                def check():
+                    _raise_if_cancelled(progress)
+
+                _report(progress, 1, "排队等待整节音频下载")
+                with download_turn(check):
+                    folder = stack.enter_context(TemporaryDirectory(prefix="fc-audio-"))
+                    audio = Path(folder) / "lesson.wav"
+                    download(
+                        video_url, audio, duration_hint, check,
+                        lambda message: _report(progress, 2, message),
+                    )
+                    video_url = str(audio)
+                    _report(progress, 3, "整节音频已就绪，等待转写")
+                    stack.enter_context(slot)
+            else:
+                stack.enter_context(slot)
             _report(progress, 4, "正在准备本地语音识别模型")
             using_cpu_fallback = False
             try:
@@ -241,7 +263,7 @@ class LocalTranscriptionService:
         _report(
             progress,
             12,
-            "正在连接课堂录像并准备音频；首次输出前需要完成远程解码、VAD 和特征准备"
+            "正在准备音频，首次输出前需要完成解码、语音检测和特征提取"
             f"（并发上限 {self.config.asr_max_concurrent_tasks}）",
         )
         heartbeat = _PreparationHeartbeat(progress)
@@ -558,6 +580,12 @@ class LocalTranscriptionService:
         cache_identity = f"repo:{repo_id}"
         with _model_maintenance_window():
             with _MODEL_LOCK:
+                root = self.config.asr_models_dir.resolve()
+                if (
+                    repo_cache.resolve() != root / cache_name
+                    or lock_cache.resolve() != root / ".locks" / cache_name
+                ):
+                    raise LocalTranscriptionError("语音模型缓存路径非法")
                 for key in [
                     key
                     for key in _MODEL_CACHE
@@ -621,10 +649,10 @@ class LocalTranscriptionService:
         return str(repo_id)
 
     def _model_aliases_for_repo(self, repo_id: str) -> tuple[str, ...]:
-        from .environment import all_asr_model_names
+        from .environment import available_asr_models
 
         aliases: list[str] = []
-        for candidate in all_asr_model_names():
+        for candidate in available_asr_models():
             try:
                 if self._model_repo_id(candidate) == repo_id:
                     aliases.append(candidate)
@@ -644,11 +672,9 @@ class LocalTranscriptionService:
     @staticmethod
     def _validate_managed_model(model_name: str) -> str:
         configured = str(model_name or "").strip()
-        from .environment import all_asr_model_names
+        from .environment import available_asr_models
 
-        # Keep accepting older saved aliases even when the UI shows only
-        # one canonical choice for each Hugging Face repository.
-        if configured not in set(all_asr_model_names()):
+        if configured not in set(available_asr_models()):
             raise LocalTranscriptionError(f"模型管理不支持该 faster-whisper 模型：{configured}")
         return configured
 
@@ -743,6 +769,20 @@ class LocalTranscriptionService:
 
         cache_dir = str(self.config.asr_models_dir)
         _report_detail(progress, 0, f"正在检查语音模型 {configured} 的本地缓存")
+        if model_name is None:
+            # Inference must work offline. Explicit model downloads still check for updates.
+            from huggingface_hub.errors import LocalEntryNotFoundError
+
+            try:
+                cached = Path(snapshot_download(
+                    repo_id, cache_dir=cache_dir, allow_patterns=_MODEL_ALLOW_PATTERNS,
+                    local_files_only=True,
+                ))
+            except LocalEntryNotFoundError:
+                pass
+            else:
+                if self._snapshot_complete(cached):
+                    return str(cached)
         try:
             files = snapshot_download(
                 repo_id,
@@ -967,7 +1007,7 @@ class _PreparationHeartbeat:
                     self.progress,
                     12,
                     "正在读取并预处理课堂录像音频："
-                    f"已等待 {_timestamp(elapsed)}；正在进行远程解码 / VAD / 特征准备，"
+                    f"已等待 {_timestamp(elapsed)}；正在解码、检测语音和提取特征，"
                     "完成后会开始显示媒体转写百分比",
                 )
             except Exception:
@@ -1150,8 +1190,8 @@ def _transcription_slot(limit: int, progress: ProgressCallback | None = None):
             _TRANSCRIPTION_CONDITION.wait(timeout=1.0)
         _ACTIVE_TRANSCRIPTIONS += 1
         active = _ACTIVE_TRANSCRIPTIONS
-    _report(progress, 11, f"已进入本地转写队列：{active}/{limit} 个任务运行中")
     try:
+        _report(progress, 11, f"已进入本地转写队列：{active}/{limit} 个任务运行中")
         yield
     finally:
         with _TRANSCRIPTION_CONDITION:

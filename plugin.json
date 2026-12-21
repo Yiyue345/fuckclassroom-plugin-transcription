@@ -1,10 +1,10 @@
 {
   "id": "transcription",
   "name": "本地语音转写",
-  "version": "0.1.0",
+  "version": "0.3.0",
   "api_version": 1,
-  "app_requires": ">=0.1,<0.3",
-  "description": "使用 faster-whisper 从课程录像生成本地转写，并提供模型管理与运行环境检测。",
+  "app_requires": ">=0.3.0.dev0",
+  "description": "管理本地语音识别模型并将课次音频转写为文字。",
   "requires": [
     "processing"
   ],
@@ -32,5 +32,125 @@
   "entry": "plugin.py",
   "route_prefix": null,
   "rpc_api_version": null,
-  "rpc_permissions": []
+  "rpc_permissions": [],
+  "order": 30,
+  "ui_modes": [
+    "desktop",
+    "web"
+  ],
+  "ui": {
+    "api_version": 1,
+    "micro_slots": [
+      {
+        "icon": "activity",
+        "id": "transcription-status",
+        "label": "查看转写状态",
+        "rpc_method": "transcription.status",
+        "slot": "transcription.actions"
+      },
+      {
+        "icon": "download",
+        "id": "download-model",
+        "label": "下载语音模型",
+        "rpc_method": "transcription.download_model",
+        "slot": "transcription.actions"
+      }
+    ],
+    "nav_items": [
+      {
+        "icon": "mic",
+        "id": "transcription",
+        "label": "本地语音转写",
+        "route": "/transcription"
+      }
+    ],
+    "page": {
+      "entry": "ui/index.html",
+      "keep_alive": false,
+      "media_capabilities": []
+    },
+    "settings_sections": [
+      {
+        "fields": [
+          {
+            "description": "",
+            "label": "语音识别模型",
+            "name": "asr_model",
+            "type": "text"
+          },
+          {
+            "description": "",
+            "label": "推理设备",
+            "name": "asr_device",
+            "options": [
+              "cpu",
+              "cuda",
+              "auto"
+            ],
+            "type": "select"
+          },
+          {
+            "description": "",
+            "label": "计算精度",
+            "name": "asr_compute_type",
+            "type": "text"
+          },
+          {
+            "description": "",
+            "label": "每个模型 CPU 线程",
+            "max": 64,
+            "min": 1,
+            "name": "asr_cpu_threads",
+            "type": "number"
+          },
+          {
+            "description": "",
+            "label": "模型 Worker 数",
+            "max": 16,
+            "min": 1,
+            "name": "asr_num_workers",
+            "type": "number"
+          },
+          {
+            "description": "",
+            "label": "同时转写课次数",
+            "max": 8,
+            "min": 1,
+            "name": "asr_max_concurrent_tasks",
+            "type": "number"
+          },
+          {
+            "description": "",
+            "label": "单课批量大小",
+            "max": 32,
+            "min": 1,
+            "name": "asr_batch_size",
+            "type": "number"
+          },
+          {
+            "description": "",
+            "label": "音频预取队列",
+            "max": 8,
+            "min": 1,
+            "name": "audio_prefetch_queue_size",
+            "type": "number"
+          },
+          {
+            "description": "",
+            "label": "启用 BatchedInferencePipeline 批量推理",
+            "name": "asr_use_batched",
+            "type": "boolean"
+          },
+          {
+            "description": "",
+            "label": "中文转写自动转换为简体",
+            "name": "asr_simplified_chinese",
+            "type": "boolean"
+          }
+        ],
+        "id": "transcription",
+        "label": "语音转写"
+      }
+    ]
+  }
 }

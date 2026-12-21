@@ -2,7 +2,7 @@ name: Test plugin
 
 on:
   push:
-    branches: ["main", "plugin-management"]
+    branches: ["main", "plugin-management", "tauri-migration"]
   pull_request:
   workflow_dispatch:
 
@@ -34,9 +34,9 @@ jobs:
           assert [item["import"] for item in data["python_requires"]] == [
               "faster_whisper", "huggingface_hub", "opencc"
           ]
-          assert SpecifierSet(data["app_requires"]).contains(Version("0.2.0.dev0"), prereleases=True)
+          assert SpecifierSet(data["app_requires"]).contains(Version("0.3.0"), prereleases=True)
       - name: Check Python syntax
-        run: python -m compileall -q __init__.py plugin.py engine.py environment.py errors.py routes.py services.py worker.py scripts/build_registry_artifact.py tests
+        run: python -m compileall -q __init__.py plugin.py engine.py environment.py errors.py routes.py services.py worker.py scripts/build_registry_artifact.py tests lesson_audio.py
       - name: Check external Worker imports
         shell: bash
         run: |
@@ -60,5 +60,5 @@ jobs:
       - name: Smoke-build Registry v1 artifact
         shell: bash
         run: |
-          python scripts/build_registry_artifact.py 0.1.0-ci.0
-          sha256sum -c transcription-0.1.0-ci.0.zip.sha256
+          python scripts/build_registry_artifact.py 0.3.0-ci.0
+          sha256sum -c transcription-0.3.0-ci.0.zip.sha256

@@ -41,6 +41,7 @@ def handle_call(method, params, context, progress):
         progress=progress,
         force=bool(params.get("force", False)),
         duration_hint_seconds=params.get("duration_hint_seconds"),
+        stage_audio=True,
     )
     return {
         "path": str(result.path),

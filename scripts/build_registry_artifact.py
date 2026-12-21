@@ -19,8 +19,9 @@ ROOT_FILES = (
     "__init__.py", "plugin.json", "plugin.py", "engine.py", "environment.py",
     "errors.py", "routes.py", "services.py", "worker.py", "requirements.txt",
     "README.md",
+    "lesson_audio.py",
 )
-TREE_DIRS = ("templates",)
+TREE_DIRS = ("templates", "ui",)
 
 
 def validate_manifest(manifest: dict[str, object], version: str) -> None:
