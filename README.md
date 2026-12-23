@@ -5,7 +5,7 @@ FuckClassroom 的独立本地语音转写插件，插件 ID 为 `transcription`�
 ## 功能
 
 - faster-whisper 本地语音转写
-- CUDA / CPU 运行环境检测与回退
+- CUDA / CPU 运行环境检测与回退。打开宿主的开发者诊断后可查看运行库版本和支持精度。
 - 模型下载、删除、缓存状态与下载进度
 - 简体中文转换
 - 独立 Worker 进程执行长时间转写任务
@@ -18,7 +18,7 @@ FuckClassroom 的独立本地语音转写插件，插件 ID 为 `transcription`�
 
 ## 依赖
 
-- FuckClassroom: `>=0.1,<0.3`
+- FuckClassroom: `>=0.3.0.dev0`
 - Plugin API: `1`
 - Required plugin: `processing`
 - `faster-whisper>=1.1`

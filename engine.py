@@ -94,6 +94,7 @@ class LocalTranscriptionService:
                     output_path.write_text(normalized + "\n", encoding="utf-8")
                 export_path = self._export_transcript(output_path, normalized)
                 _clear_detail(progress)
+                _log(progress, f"已复用本地语音转写缓存（{len(normalized)} 字）", "info")
                 _report(progress, 100, "已复用本地语音转写")
                 return LocalTranscriptionResult(
                     output_path,
@@ -115,14 +116,27 @@ class LocalTranscriptionService:
                 with download_turn(check):
                     folder = stack.enter_context(TemporaryDirectory(prefix="fc-audio-"))
                     audio = Path(folder) / "lesson.wav"
+                    stage_started = time.monotonic()
+                    _log(progress, "开始下载并解码整节课堂音频（16kHz 单声道）", "info")
                     download(
                         video_url, audio, duration_hint, check,
                         lambda message: _report(progress, 2, message),
+                    )
+                    stage_elapsed = time.monotonic() - stage_started
+                    staged_seconds = _wav_duration_seconds(audio) or duration_hint
+                    _log(
+                        progress,
+                        f"整节音频准备完成：时长 {_timestamp(staged_seconds)}，耗时 {stage_elapsed:.1f}s",
+                        "info",
                     )
                     video_url = str(audio)
                     _report(progress, 3, "整节音频已就绪，等待转写")
                     stack.enter_context(slot)
             else:
+                if urlparse(video_url).scheme not in {"http", "https"}:
+                    staged_seconds = _wav_duration_seconds(Path(video_url)) or duration_hint
+                    dur_label = f"（时长 {_timestamp(staged_seconds)}）" if staged_seconds else ""
+                    _log(progress, f"命中已预下载的本地音频，直接进入转写{dur_label}", "info")
                 stack.enter_context(slot)
             _report(progress, 4, "正在准备本地语音识别模型")
             using_cpu_fallback = False
@@ -135,6 +149,7 @@ class LocalTranscriptionService:
                 using_cpu_fallback = True
             _clear_detail(progress)
 
+            infer_started = time.monotonic()
             try:
                 lines, duration = self._transcribe_with_model(
                     model,
@@ -148,6 +163,7 @@ class LocalTranscriptionService:
                 _raise_if_cancelled(progress)
                 if not using_cpu_fallback and self._should_fallback_to_cpu(exc):
                     cpu_model = self._load_cpu_fallback_model(progress, exc)
+                    infer_started = time.monotonic()
                     try:
                         lines, duration = self._transcribe_with_model(
                             cpu_model,
@@ -172,6 +188,19 @@ class LocalTranscriptionService:
         temporary.write_text(text + "\n", encoding="utf-8")
         temporary.replace(output_path)
         export_path = self._export_transcript(output_path, text)
+        infer_elapsed = max(0.001, time.monotonic() - infer_started)
+        effective_duration = duration or duration_hint
+        speed_suffix = (
+            f"，实时倍率 {effective_duration / infer_elapsed:.1f}x"
+            if effective_duration > 0
+            else ""
+        )
+        _log(
+            progress,
+            f"本地语音转写完成：{len(lines)} 段、{len(text)} 字，"
+            f"耗时 {infer_elapsed:.1f}s{speed_suffix}",
+            "info",
+        )
         _report(progress, 100, "本地语音转写完成，结果已保存到文件管理")
         return LocalTranscriptionResult(
             path=output_path,
@@ -708,8 +737,10 @@ class LocalTranscriptionService:
             _log(progress, message, level)
         _log(
             progress,
-            f"本次 ASR 运行配置：device={effective_device}, "
-            f"compute_type={effective_compute_type}",
+            f"本次 ASR 运行配置：model={self.config.asr_model}, device={effective_device}, "
+            f"compute_type={effective_compute_type}, "
+            f"batched={str(self.config.asr_use_batched).lower()}(batch_size={self.config.asr_batch_size}), "
+            f"concurrency={self.config.asr_max_concurrent_tasks}",
             "info",
         )
         key = (
@@ -723,11 +754,17 @@ class LocalTranscriptionService:
         with _MODEL_LOCK:
             model = _MODEL_CACHE.get(key)
             if model is not None:
+                _log(
+                    progress,
+                    f"已复用常驻语音模型 {self.config.asr_model}（{effective_device}/{effective_compute_type}）",
+                    "info",
+                )
                 return model
             try:
                 self.config.asr_models_dir.mkdir(parents=True, exist_ok=True)
                 model_path = self._ensure_model_files(progress)
                 _report(progress, 8, "正在加载本地语音识别模型")
+                load_started = time.monotonic()
                 model = WhisperModel(
                     model_path,
                     device=effective_device,
@@ -735,6 +772,12 @@ class LocalTranscriptionService:
                     cpu_threads=self.config.asr_cpu_threads,
                     num_workers=self.config.asr_num_workers,
                     local_files_only=True,
+                )
+                _log(
+                    progress,
+                    f"语音模型 {self.config.asr_model} 加载完成（{effective_device}/{effective_compute_type}），"
+                    f"耗时 {time.monotonic() - load_started:.1f}s",
+                    "info",
                 )
             except LocalTranscriptionError:
                 raise
@@ -945,21 +988,44 @@ class _TranscriptionProgress:
     def __init__(self, progress: ProgressCallback | None, duration: float) -> None:
         self.progress = progress
         self.duration = max(0.0, duration)
+        self.started_at = time.monotonic()
         self.last_media_percent = -1
         self.last_report_at = 0.0
+        self.last_log_percent = 0
+        self.last_log_at = self.started_at
 
     def report(self, media_end: float) -> None:
         if self.progress is None:
             return
+        now = time.monotonic()
         if self.duration <= 0:
-            now = time.monotonic()
             if now - self.last_report_at >= 1.0:
                 _report(self.progress, 55, f"正在本地转写：已处理到 {_timestamp(media_end)}")
                 self.last_report_at = now
+            if media_end > 0 and now - self.last_log_at >= 30.0:
+                elapsed = max(0.001, now - self.started_at)
+                _log(
+                    self.progress,
+                    f"转写进度：已处理到 {_timestamp(media_end)}（速度 {media_end / elapsed:.1f}x，已耗时 {elapsed:.0f}s）",
+                    "info",
+                )
+                self.last_log_at = now
             return
 
         media_percent = max(0, min(100, int((media_end / self.duration) * 100)))
-        now = time.monotonic()
+        if (
+            media_percent - self.last_log_percent >= 20
+            or (now - self.last_log_at >= 30.0 and media_percent > self.last_log_percent)
+        ):
+            elapsed = max(0.001, now - self.started_at)
+            _log(
+                self.progress,
+                f"转写进度：{_timestamp(media_end)} / {_timestamp(self.duration)}（{media_percent}%），"
+                f"速度 {media_end / elapsed:.1f}x，已耗时 {elapsed:.0f}s",
+                "info",
+            )
+            self.last_log_percent = media_percent
+            self.last_log_at = now
         percent_jump = media_percent - self.last_media_percent
         if self.last_media_percent >= 0 and percent_jump < 5:
             if media_percent <= self.last_media_percent or now - self.last_report_at < 1.0:
@@ -1261,6 +1327,19 @@ def _to_simplified_chinese(text: str) -> str:
             _OPENCC_CONVERTER = OpenCC("t2s")
         converter = _OPENCC_CONVERTER
     return converter.convert(text)
+
+
+def _wav_duration_seconds(path: Path) -> float:
+    try:
+        import wave
+
+        with wave.open(str(path), "rb") as wav:
+            rate = wav.getframerate()
+            if rate > 0:
+                return wav.getnframes() / rate
+    except Exception:
+        return 0.0
+    return 0.0
 
 
 def _timestamp(seconds: float) -> str:

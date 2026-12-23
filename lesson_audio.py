@@ -22,39 +22,73 @@ _changed = threading.Condition()
 
 
 @contextmanager
-def download_turn(check):
-    # Keep the turn until the caller acquires an ASR slot. This bounds lookahead
-    # to one lesson, even when dozens of RPC requests arrive at once.
+def download_turn(check, *, max_concurrent: int = 1):
+    # Keep the turn until the caller acquires an ASR slot. By default this bounds
+    # concurrent downloads to one stream, preventing WAF throttling.
+    limit = max(1, int(max_concurrent))
     ticket = object()
     with _changed:
         _turns.append(ticket)
     try:
-        with _changed:
-            while _turns[0] is not ticket:
-                check()
+        while True:
+            # A paused task must not hold the queue lock while waiting.
+            check()
+            with _changed:
+                try:
+                    position = _turns.index(ticket)
+                except ValueError:
+                    position = limit
+                if position < limit:
+                    break
                 _changed.wait(1)
-        check()
         yield
     finally:
         with _changed:
-            _turns.remove(ticket)
+            if ticket in _turns:
+                _turns.remove(ticket)
             _changed.notify_all()
 
 
-def _decode(url, path):
+class _ReadGate:
+    """Stop pulling packets when the parent is waiting for resume or a worker ACK."""
+
+    def __init__(self):
+        self._condition = threading.Condition()
+        self._until = 0.0
+
+    def allow(self):
+        with self._condition:
+            self._until = time.monotonic() + 0.6
+            self._condition.notify_all()
+
+    def wait(self):
+        with self._condition:
+            self._condition.wait_for(lambda: time.monotonic() < self._until)
+
+
+def _decode(url, path, gate=None):
     import av
 
     if urlsplit(url).scheme not in ("http", "https"):
         raise ValueError("invalid media scheme")
+    if gate:
+        gate.wait()
     with av.open(url, timeout=(15, 30), metadata_errors="ignore",
                  options={"protocol_whitelist": "http,https,tcp,tls,crypto"}) as source:
         stream = source.streams.audio[0]
         resampler = av.AudioResampler(format="s16", layout="mono", rate=_RATE)
         with wave.open(str(path), "wb") as audio:
             audio.setparams((1, 2, _RATE, 0, "NONE", ""))
-            for frame in source.decode(stream):
-                for part in resampler.resample(frame):
-                    audio.writeframesraw(bytes(part.planes[0])[:part.samples * 2])
+            packets = source.demux(stream)
+            while True:
+                if gate:
+                    gate.wait()
+                packet = next(packets, None)
+                if packet is None:
+                    break
+                for frame in packet.decode():
+                    for part in resampler.resample(frame):
+                        audio.writeframesraw(bytes(part.planes[0])[:part.samples * 2])
             for part in resampler.resample(None):
                 audio.writeframesraw(bytes(part.planes[0])[:part.samples * 2])
 
@@ -73,8 +107,19 @@ def _attempt(url, path, duration, check, report):
             child.stdin.write(json.dumps(url).encode("ascii") + b"\n")
             child.stdin.flush()
             while child.poll() is None:
+                # Only renew permission to read after the task has passed its pause check.
+                before = time.monotonic()
                 check()
                 now = time.monotonic()
+                blocked = now - before
+                start += blocked
+                advanced += blocked
+                last_report += blocked
+                try:
+                    child.stdin.write(b".")
+                    child.stdin.flush()
+                except BrokenPipeError:
+                    break
                 current = path.stat().st_size if path.exists() else 0
                 if current > size:
                     advanced, size = now, current
@@ -83,10 +128,14 @@ def _attempt(url, path, duration, check, report):
                 if now - last_report >= 5:
                     seconds = size / (2 * _RATE)
                     amount = f"{min(99, int(seconds * 100 / duration))}%" if duration else f"{seconds:.0f} 秒"
+                    before = time.monotonic()
                     report(f"正在下载整节音频 {amount}，已等待 {int(now - advanced)} 秒无新增")
-                    last_report = now
-                time.sleep(0.5)
-            if child.returncode:
+                    blocked = time.monotonic() - before
+                    start += blocked
+                    advanced += blocked
+                    last_report = now + blocked
+                time.sleep(0.2)
+            if child.wait(timeout=3):
                 raise OSError("音频读取或解码失败")
         finally:
             if child.poll() is None:
@@ -124,17 +173,21 @@ def download(url, path, duration, check, report):
                 time.sleep(1)
 
 
-def _watch_parent():
+def _watch_parent(gate):
     # Windows venv launchers may outlive the worker. EOF on the worker's pipe
     # reaches the decoder even when the launcher is the immediate parent.
-    if not os.read(sys.stdin.fileno(), 1):
-        os._exit(1)
+    while os.read(sys.stdin.fileno(), 64):
+        gate.allow()
+    os._exit(1)
 
 
 if __name__ == "__main__":
     if sys.argv[2:] == ["--watch"]:
-        source = json.loads(sys.stdin.buffer.readline())
-        threading.Thread(target=_watch_parent, daemon=True).start()
+        # Read the header without buffering any subsequent control bytes.
+        source = json.loads(sys.stdin.buffer.raw.readline())
+        gate = _ReadGate()
+        threading.Thread(target=_watch_parent, args=(gate,), daemon=True).start()
     else:
         source = sys.stdin.buffer.read().decode("utf-8")
-    _decode(source, sys.argv[1])
+        gate = None
+    _decode(source, sys.argv[1], gate)

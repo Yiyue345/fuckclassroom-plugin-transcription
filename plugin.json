@@ -129,7 +129,7 @@
           },
           {
             "description": "",
-            "label": "音频预取队列",
+            "label": "单课分段解码预取队列",
             "max": 8,
             "min": 1,
             "name": "audio_prefetch_queue_size",

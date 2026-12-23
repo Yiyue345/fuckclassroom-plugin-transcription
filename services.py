@@ -64,6 +64,12 @@ class TranscriptionProcessProxy:
             raise LocalTranscriptionError("语音模型删除返回格式错误")
         return dict(payload)
 
+    def prefetch_audio(self, url, path, duration, check, report, *, max_concurrent: int = 1):
+        from .lesson_audio import download, download_turn
+
+        with download_turn(check, max_concurrent=max_concurrent):
+            download(url, path, duration, check, report)
+
     def transcribe_url(
         self,
         video_url: str,
