@@ -114,7 +114,7 @@ class LocalTranscriptionService:
 
                 _report(progress, 1, "排队等待整节音频下载")
                 with download_turn(check):
-                    folder = stack.enter_context(TemporaryDirectory(prefix="fc-audio-"))
+                    folder = stack.enter_context(TemporaryDirectory(prefix="fc-audio-", ignore_cleanup_errors=True))
                     audio = Path(folder) / "lesson.wav"
                     stage_started = time.monotonic()
                     _log(progress, "开始下载并解码整节课堂音频（16kHz 单声道）", "info")

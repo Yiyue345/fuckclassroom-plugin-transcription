@@ -158,11 +158,18 @@ def download(url, path, duration, check, report):
         check()
         report(f"正在下载整节音频（第 {attempt}/{_ATTEMPTS} 次）")
         try:
-            _attempt(url, path, duration, check, report)
+            try:
+                _attempt(url, path, duration, check, report)
+            except BaseException:
+                # The child has exited. Preserve cancellation even on Windows file locks.
+                try:
+                    path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+                raise
             return
         except (OSError, EOFError, wave.Error) as exc:
             check()
-            path.unlink(missing_ok=True)
             reason = "超时" if isinstance(exc, TimeoutError) else "失败或音频不完整"
             if attempt == _ATTEMPTS:
                 raise LocalTranscriptionError(f"整节音频下载{reason}，已尝试 {attempt} 次") from exc
